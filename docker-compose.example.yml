@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # Example: Rawrr watching for updates
   rawrr:
@@ -9,6 +7,8 @@ services:
         GIT_COMMIT_HASH: ${GIT_COMMIT_HASH:-unknown}
     image: rawrr:latest
     container_name: rawrr
+    labels:
+      rawrr.policy: "ignore"  # rawrr never upgrades itself; say so explicitly
     environment:
       # Startup delay before first poll (seconds)
       RAWRR_STARTUP_DELAY_SECS: "30"
@@ -19,16 +19,27 @@ services:
       # Delay between image release and upgrade (hours) - 6 hours default
       RAWRR_RELEASE_DELAY_HOURS: "6"
 
+      # Hours between repeat reminders for notify-policy containers (0 = every poll)
+      RAWRR_RENOTIFY_INTERVAL_HOURS: "24"
+
       # Path to state file
       RAWRR_STATE_FILE: "/var/lib/rawrr/state.json"
 
       # Docker socket
       DOCKER_HOST: "unix:///var/run/docker.sock"
 
-      # Label names for controlling behavior
-      RAWRR_LABEL_IGNORE: "rawrr.ignore"
-      RAWRR_LABEL_NOTIFY: "rawrr.notify"
-      RAWRR_LABEL_UPDATE: "rawrr.update"
+      # Label holding each container's policy: update, notify, or ignore
+      RAWRR_LABEL_POLICY: "rawrr.policy"
+
+      # Registry credentials (recommended for Docker Hub)
+      # RAWRR_REGISTRY_CREDENTIALS: "docker.io=myuser:dckr_pat_xxxx,ghcr.io=myuser:ghp_xxxx"
+
+      # Compose mode: upgrade compose-managed containers with `docker compose up`
+      # so they keep network aliases, healthchecks, etc. Also uncomment the
+      # project mount under volumes. Try it with RAWRR_COMPOSE_DRY_RUN first.
+      # RAWRR_COMPOSE_UP: "true"
+      # RAWRR_COMPOSE_DRY_RUN: "true"
+      # RAWRR_COMPOSE_WAIT_TIMEOUT_SECS: "180"
 
       # Notifier: gotify, ntfy, or empty for disabled
       RAWRR_NOTIFIER: "gotify"
@@ -50,6 +61,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - rawrr_state:/var/lib/rawrr
+      # Compose mode only: this project's directory, at the SAME absolute path
+      # as on the host (compose hands these paths straight to the daemon).
+      # - /srv/stack:/srv/stack:ro
 
     restart: unless-stopped
 

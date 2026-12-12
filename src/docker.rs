@@ -16,6 +16,24 @@ pub struct ContainerSpec {
     extra_networks: Vec<String>,
 }
 
+/// Identifies a local image precisely enough to roll back to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageIdentity {
+    /// Local image ID (`sha256:…` of the image config). The old image keeps this
+    /// ID on disk after an upgrade until it is pruned.
+    pub image_id: String,
+    /// Matching RepoDigests entry, e.g. `linuxserver/dokuwiki@sha256:…`. None for
+    /// images that were built locally or never pulled from a registry.
+    pub repo_digest: Option<String>,
+}
+
+impl ImageIdentity {
+    /// The `sha256:…` part of `repo_digest`, comparable with registry digests.
+    pub fn digest(&self) -> Option<&str> {
+        self.repo_digest.as_deref().and_then(|d| d.split_once('@')).map(|(_, d)| d)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Container {
     pub id: String,
@@ -210,17 +228,21 @@ impl DockerClient {
             .ok_or_else(|| anyhow!("No Docker-Content-Digest header in response"))
     }
 
-    /// Returns the registry digest stored in the local image's RepoDigests, i.e. the
-    /// `sha256:…` portion of entries like `nginx@sha256:…`. This is the same value
-    /// the registry returns in the Docker-Content-Digest header, so it can be compared
-    /// directly with the result of `get_image_digest`.
-    pub async fn get_local_image_digest(&self, image_id: &str) -> Result<Option<String>> {
-        let info = self.docker.inspect_image(image_id).await?;
-        Ok(info
-            .repo_digests
-            .unwrap_or_default()
-            .into_iter()
-            .find_map(|d| d.split_once('@').map(|(_, digest)| digest.to_string())))
+    /// Returns the local image ID plus the RepoDigests entry (`repo@sha256:…`) that
+    /// belongs to `image_ref`'s repository. The digest part of that entry is the same
+    /// value the registry returns in Docker-Content-Digest, so it can be compared
+    /// directly with `get_image_digest`; the full entry is a pullable rollback ref.
+    pub async fn get_local_image_identity(
+        &self,
+        image_id_or_ref: &str,
+        image_ref: &str,
+    ) -> Result<ImageIdentity> {
+        let info = self.docker.inspect_image(image_id_or_ref).await?;
+        let repo_digests = info.repo_digests.unwrap_or_default();
+        Ok(ImageIdentity {
+            image_id: info.id.unwrap_or_else(|| image_id_or_ref.to_string()),
+            repo_digest: select_repo_digest(&repo_digests, image_ref),
+        })
     }
 
     pub async fn pull_image(&self, image: &str) -> Result<()> {
@@ -449,6 +471,32 @@ fn extract_quoted_param(params: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// Picks the RepoDigests entry whose repository matches `image_ref`. Falls back to
+/// the first entry if none match (e.g. the image was pulled under another name).
+pub(crate) fn select_repo_digest(repo_digests: &[String], image_ref: &str) -> Option<String> {
+    let want = repo_key(strip_tag(image_ref));
+    repo_digests
+        .iter()
+        .find(|d| d.split_once('@').map(|(name, _)| repo_key(name) == want).unwrap_or(false))
+        .or_else(|| repo_digests.first())
+        .cloned()
+}
+
+/// Normalised (registry, repository) for a reference with no tag or digest.
+fn repo_key(name: &str) -> Option<(String, String)> {
+    // A dummy tag keeps parse_image_ref from mistaking a registry port for a tag.
+    parse_image_ref(&format!("{}:x", name)).ok().map(|(r, repo, _)| (r, repo))
+}
+
+/// Removes a trailing `:tag` and/or `@digest`, leaving any `host:port/` prefix intact.
+fn strip_tag(image_ref: &str) -> &str {
+    let no_digest = image_ref.split('@').next().unwrap_or(image_ref);
+    match no_digest.rfind(':') {
+        Some(i) if !no_digest[i..].contains('/') => &no_digest[..i],
+        _ => no_digest,
+    }
+}
+
 fn parse_image_ref(image: &str) -> Result<(String, String, String)> {
     let (name, tag) = if let Some(at) = image.rfind(':') {
         let (n, t) = image.split_at(at);
@@ -565,6 +613,61 @@ mod tests {
             extract_quoted_param(params, "service"),
             Some("svc".to_string())
         );
+    }
+
+    #[test]
+    fn test_strip_tag() {
+        assert_eq!(strip_tag("nginx"), "nginx");
+        assert_eq!(strip_tag("nginx:1.25"), "nginx");
+        assert_eq!(strip_tag("reg.example.com:5000/app"), "reg.example.com:5000/app");
+        assert_eq!(strip_tag("reg.example.com:5000/app:v2"), "reg.example.com:5000/app");
+        assert_eq!(strip_tag("nginx@sha256:abc"), "nginx");
+    }
+
+    #[test]
+    fn test_select_repo_digest_matches_repository() {
+        let digests = vec![
+            "otherorg/fork@sha256:111".to_string(),
+            "linuxserver/dokuwiki@sha256:222".to_string(),
+        ];
+        assert_eq!(
+            select_repo_digest(&digests, "linuxserver/dokuwiki").as_deref(),
+            Some("linuxserver/dokuwiki@sha256:222")
+        );
+    }
+
+    #[test]
+    fn test_select_repo_digest_normalises_docker_hub() {
+        // Container image "docker.io/authelia/authelia:4" vs RepoDigest without registry
+        let digests = vec!["authelia/authelia@sha256:333".to_string()];
+        assert_eq!(
+            select_repo_digest(&digests, "docker.io/authelia/authelia:4").as_deref(),
+            Some("authelia/authelia@sha256:333")
+        );
+        // Official image: "nginx" == "library/nginx"
+        let digests = vec!["nginx@sha256:444".to_string()];
+        assert!(select_repo_digest(&digests, "docker.io/library/nginx:latest").is_some());
+    }
+
+    #[test]
+    fn test_select_repo_digest_falls_back_to_first() {
+        let digests = vec!["a/b@sha256:555".to_string()];
+        assert_eq!(select_repo_digest(&digests, "c/d:1").as_deref(), Some("a/b@sha256:555"));
+    }
+
+    #[test]
+    fn test_select_repo_digest_empty() {
+        assert!(select_repo_digest(&[], "nginx").is_none());
+    }
+
+    #[test]
+    fn test_image_identity_digest() {
+        let id = ImageIdentity {
+            image_id: "sha256:id".into(),
+            repo_digest: Some("nginx@sha256:abc".into()),
+        };
+        assert_eq!(id.digest(), Some("sha256:abc"));
+        assert_eq!(ImageIdentity::default().digest(), None);
     }
 
     #[test]

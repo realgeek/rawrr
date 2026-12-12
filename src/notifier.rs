@@ -5,15 +5,18 @@ use tracing::{debug, warn};
 #[derive(Debug, Clone)]
 pub struct Notification {
     pub service_name: String,
-    pub old_digest: String,
-    pub new_digest: String,
+    /// Image reference as written in the container config, e.g. `nginx:latest`.
+    pub image: String,
     pub action: NotificationAction,
+    /// Extra text, e.g. the error when an update failed.
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationAction {
     Update,
     NotifyOnly,
+    UpdateFailed,
 }
 
 pub struct Notifier;
@@ -36,25 +39,14 @@ impl Notifier {
 }
 
 async fn send_gotify(url: &str, token: &str, notification: &Notification) -> Result<()> {
-    let title = match notification.action {
-        NotificationAction::Update => {
-            format!("🐳 {} - Update Available & Applied", notification.service_name)
-        }
-        NotificationAction::NotifyOnly => {
-            format!("ℹ️ {} - Update Available", notification.service_name)
-        }
-    };
-    
-    let message = format!(
-        "Old digest: {}\nNew digest: {}",
-        truncate_digest(&notification.old_digest),
-        truncate_digest(&notification.new_digest)
-    );
-    
+    let title = title(notification);
+    let message = body(notification);
+
     let payload = serde_json::json!({
         "title": title,
         "message": message,
         "priority": match notification.action {
+            NotificationAction::UpdateFailed => 8,
             NotificationAction::Update => 5,
             NotificationAction::NotifyOnly => 3,
         }
@@ -75,21 +67,9 @@ async fn send_gotify(url: &str, token: &str, notification: &Notification) -> Res
 }
 
 async fn send_ntfy(url: &str, topic: &str, notification: &Notification) -> Result<()> {
-    let title = match notification.action {
-        NotificationAction::Update => {
-            format!("🐳 {} - Update Applied", notification.service_name)
-        }
-        NotificationAction::NotifyOnly => {
-            format!("ℹ️ {} - Update Available", notification.service_name)
-        }
-    };
-    
-    let message = format!(
-        "Old: {}\nNew: {}",
-        truncate_digest(&notification.old_digest),
-        truncate_digest(&notification.new_digest)
-    );
-    
+    let title = title(notification);
+    let message = body(notification);
+
     let client = reqwest::Client::new();
     let url = format!("{}/{}", url.trim_end_matches('/'), topic);
     
@@ -109,13 +89,19 @@ async fn send_ntfy(url: &str, topic: &str, notification: &Notification) -> Resul
     Ok(())
 }
 
-fn truncate_digest(digest: &str) -> String {
-    let hash_start = digest.find(':').map(|i| i + 1).unwrap_or(0);
-    let end = (hash_start + 12).min(digest.len());
-    if end < digest.len() {
-        format!("{}…", &digest[..end])
-    } else {
-        digest.to_string()
+fn title(n: &Notification) -> String {
+    match n.action {
+        NotificationAction::Update => format!("🐳 {} - Update Applied", n.service_name),
+        NotificationAction::NotifyOnly => format!("ℹ️ {} - Update Available", n.service_name),
+        NotificationAction::UpdateFailed => format!("⚠️ {} - Update Failed", n.service_name),
+    }
+}
+
+// Image IDs/digests are deliberately left out; they are logged in full instead.
+fn body(n: &Notification) -> String {
+    match &n.detail {
+        Some(d) => format!("Image: {}\n{}", n.image, d),
+        None => format!("Image: {}", n.image),
     }
 }
 
@@ -123,31 +109,37 @@ fn truncate_digest(digest: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_truncate_digest_sha256_prefix() {
-        // "sha256:" = 7 chars, hash_start = 7, end = 7+12 = 19 < len → truncated
-        let digest = "sha256:abcdefghijklmnopqrstuvwxyz";
-        assert_eq!(truncate_digest(digest), "sha256:abcdefghijkl…");
+    fn n(action: NotificationAction, detail: Option<&str>) -> Notification {
+        Notification {
+            service_name: "plex".into(),
+            image: "plexinc/pms-docker:latest".into(),
+            action,
+            detail: detail.map(str::to_string),
+        }
     }
 
     #[test]
-    fn test_truncate_digest_no_colon() {
-        // No prefix: hash_start = 0, end = 12 < 26 → truncated
-        let digest = "abcdefghijklmnopqrstuvwxyz";
-        assert_eq!(truncate_digest(digest), "abcdefghijkl…");
+    fn test_titles() {
+        assert_eq!(title(&n(NotificationAction::Update, None)), "🐳 plex - Update Applied");
+        assert_eq!(title(&n(NotificationAction::NotifyOnly, None)), "ℹ️ plex - Update Available");
+        assert_eq!(title(&n(NotificationAction::UpdateFailed, None)), "⚠️ plex - Update Failed");
     }
 
     #[test]
-    fn test_truncate_digest_short_input() {
-        // Short enough that end == len → returned unchanged
-        let digest = "sha256:abc";
-        assert_eq!(truncate_digest(digest), "sha256:abc");
+    fn test_body_without_detail() {
+        assert_eq!(body(&n(NotificationAction::Update, None)), "Image: plexinc/pms-docker:latest");
     }
 
     #[test]
-    fn test_truncate_digest_exactly_12_hash_chars() {
-        // "sha256:" + exactly 12 hash chars = 19 chars total, end == len → no ellipsis
-        let digest = "sha256:abcdefghijkl";
-        assert_eq!(truncate_digest(digest), "sha256:abcdefghijkl");
+    fn test_body_with_detail() {
+        assert_eq!(
+            body(&n(NotificationAction::UpdateFailed, Some("compose exited 1"))),
+            "Image: plexinc/pms-docker:latest\ncompose exited 1"
+        );
+    }
+
+    #[test]
+    fn test_body_contains_no_digest() {
+        assert!(!body(&n(NotificationAction::Update, None)).contains("sha256"));
     }
 }

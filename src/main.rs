@@ -6,6 +6,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
+mod compose;
 mod config;
 mod docker;
 mod notifier;
@@ -13,7 +14,8 @@ mod rate_limiter;
 mod state;
 
 use config::Config;
-use docker::{ContainerSpec, DockerClient};
+use compose::ComposeProject;
+use docker::{ContainerSpec, DockerClient, ImageIdentity};
 use notifier::{Notification, NotificationAction, Notifier};
 use rate_limiter::RateLimiter;
 use state::RawrrState;
@@ -29,10 +31,13 @@ struct PendingUpgrade {
     service_name: String,
     container_id: String,
     image: String,
-    old_digest: String,
+    /// Image the container is running now (what a rollback would return to).
+    current: ImageIdentity,
     new_digest: String,
     policy: ContainerPolicy,
     compose_project: Option<String>,
+    /// Set when the container was created by `docker compose up`.
+    compose: Option<(ComposeProject, String)>,
     depends_on: Vec<String>,
 }
 
@@ -41,6 +46,7 @@ pub struct Rawrr {
     docker_client: DockerClient,
     state: RawrrState,
     rate_limiter: RateLimiter,
+    own_container_id: Option<String>,
 }
 
 impl Rawrr {
@@ -53,11 +59,17 @@ impl Rawrr {
             config.rate_limit_window_secs,
         );
         
+        let own_container_id = compose::own_container_id();
+        if let Some(ref id) = own_container_id {
+            debug!("Running in container {}", &id[..id.len().min(12)]);
+        }
+
         Ok(Rawrr {
             config,
             docker_client,
             state,
             rate_limiter,
+            own_container_id,
         })
     }
     
@@ -212,31 +224,44 @@ impl Rawrr {
                 continue;
             }
 
-            let running_digest = if !container.image_id.is_empty() {
-                match self.docker_client.get_local_image_digest(&container.image_id).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!("Could not read local image digest for {}: {}", service_name, e);
-                        None
-                    }
+            let current = match self
+                .docker_client
+                .get_local_image_identity(&container.image_id, &container.image)
+                .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    warn!("Could not inspect local image for {}: {}", service_name, e);
+                    ImageIdentity { image_id: container.image_id.clone(), repo_digest: None }
                 }
-            } else {
-                None
             };
 
-            if running_digest.as_deref() == Some(digest.as_str()) {
+            if current.digest() == Some(digest.as_str()) {
                 debug!("{} already running {}, skipping", service_name, short_digest(&digest));
                 continue;
+            }
+
+            if policy == ContainerPolicy::Update {
+                if let Some(ref own) = self.own_container_id {
+                    if compose::is_same_container(&container.id, own) {
+                        warn!(
+                            "{} is rawrr's own container; not upgrading itself (set {}=notify)",
+                            service_name, self.config.label_policy
+                        );
+                        continue;
+                    }
+                }
             }
 
             pending.push(PendingUpgrade {
                 service_name,
                 container_id: container.id.clone(),
                 image: container.image.clone(),
-                old_digest: running_digest.unwrap_or_default(),
+                current,
                 new_digest: digest,
                 policy,
                 compose_project: container.labels.get("com.docker.compose.project").cloned(),
+                compose: compose::compose_target(&container.labels),
                 depends_on: parse_depends_on(&container.labels),
             });
         }
@@ -249,71 +274,148 @@ impl Rawrr {
             return;
         }
 
-        // Phase 2: Notify all pending upgrades
-        for upgrade in &pending {
-            let notification = Notification {
-                service_name: upgrade.service_name.clone(),
-                old_digest: upgrade.old_digest.clone(),
-                new_digest: upgrade.new_digest.clone(),
-                action: if upgrade.policy == ContainerPolicy::Update {
-                    NotificationAction::Update
-                } else {
-                    NotificationAction::NotifyOnly
-                },
-            };
-            match Notifier::send(&self.config.notifier, &notification).await {
-                Err(e) => error!("Failed to send notification for {}: {}", upgrade.service_name, e),
-                Ok(()) if upgrade.policy == ContainerPolicy::Notify => {
-                    self.state.mark_notified(&upgrade.service_name);
-                }
-                Ok(()) => {}
+        // Phase 2: Notify-policy containers just get a notification
+        for upgrade in pending.iter().filter(|u| u.policy == ContainerPolicy::Notify) {
+            info!(
+                "{}: update available image={} running_image_id={} running_repo_digest={} new_digest={}",
+                upgrade.service_name,
+                upgrade.image,
+                upgrade.current.image_id,
+                upgrade.current.repo_digest.as_deref().unwrap_or("none"),
+                upgrade.new_digest,
+            );
+            if self.notify(upgrade, NotificationAction::NotifyOnly, None).await {
+                self.state.mark_notified(&upgrade.service_name);
             }
         }
 
-        // From here on, only Update-policy containers need action
-        let update_indices: Vec<usize> = pending.iter()
-            .enumerate()
-            .filter(|(_, u)| u.policy == ContainerPolicy::Update)
-            .map(|(i, _)| i)
-            .collect();
+        // Phase 3: Update-policy containers — record what is running, then pull
+        // every new image while everything is still up. A failed pull drops that
+        // container from this round so it is never recreated on the old image.
+        let mut to_apply: Vec<&PendingUpgrade> = Vec::new();
+        for u in pending.iter().filter(|u| u.policy == ContainerPolicy::Update) {
+            log_upgrade_plan(u);
+            if let Err(e) = self.docker_client.pull_image(&u.image).await {
+                error!("{}: failed to pull {}: {}", u.service_name, u.image, e);
+                self.notify(u, NotificationAction::UpdateFailed, Some(format!("Pull failed: {}", e)))
+                    .await;
+                continue;
+            }
+            match self.docker_client.get_local_image_identity(&u.image, &u.image).await {
+                Ok(new) => info!(
+                    "{}: pulled new_image_id={} new_repo_digest={}",
+                    u.service_name,
+                    new.image_id,
+                    new.repo_digest.as_deref().unwrap_or("none")
+                ),
+                Err(e) => warn!("{}: could not inspect pulled image: {}", u.service_name, e),
+            }
+            to_apply.push(u);
+        }
 
-        if update_indices.is_empty() {
+        if to_apply.is_empty() {
             if let Err(e) = self.state.save(&self.config.state_file) {
                 error!("Failed to save state: {}", e);
             }
             return;
         }
 
+        let (via_compose, via_api): (Vec<&PendingUpgrade>, Vec<&PendingUpgrade>) = to_apply
+            .into_iter()
+            .partition(|u| self.config.compose_up && u.compose.is_some());
+
+        self.apply_with_compose(&via_compose).await;
+        self.apply_with_api(&via_api).await;
+
+        if let Err(e) = self.state.save(&self.config.state_file) {
+            error!("Failed to save state after upgrades: {}", e);
+        }
+    }
+
+    /// One `docker compose up` per project, naming every service being upgraded
+    /// so compose orders them (and brings up their dependencies) itself.
+    async fn apply_with_compose(&mut self, upgrades: &[&PendingUpgrade]) {
+        let mut groups: Vec<(ComposeProject, Vec<&PendingUpgrade>)> = Vec::new();
+        for &u in upgrades {
+            let (project, _) = u.compose.as_ref().expect("partitioned on compose.is_some()");
+            match groups.iter_mut().find(|(p, _)| p == project) {
+                Some((_, members)) => members.push(u),
+                None => groups.push((project.clone(), vec![u])),
+            }
+        }
+
+        for (project, members) in groups {
+            let services: Vec<String> =
+                members.iter().map(|u| u.compose.as_ref().unwrap().1.clone()).collect();
+            info!(
+                "Upgrading compose project '{}' via docker compose: {}",
+                project.name,
+                services.join(", ")
+            );
+
+            let result = match compose::config_check(&project).await {
+                Err(e) => Err(anyhow::anyhow!("compose config check failed, nothing changed: {}", e)),
+                Ok(()) => compose::up(
+                    &project,
+                    &services,
+                    self.config.compose_wait_timeout_secs,
+                    self.config.compose_dry_run,
+                )
+                .await
+                .map(|_| ()),
+            };
+
+            match result {
+                Ok(()) if self.config.compose_dry_run => {
+                    info!(
+                        "Compose dry-run for '{}' finished; containers unchanged, will retry next poll",
+                        project.name
+                    );
+                }
+                Ok(()) => {
+                    for u in members {
+                        self.finish_upgrade(u).await;
+                    }
+                }
+                Err(e) => {
+                    error!("Compose upgrade of '{}' failed: {}", project.name, e);
+                    for u in members {
+                        log_rollback_hint(u);
+                        self.notify(u, NotificationAction::UpdateFailed, Some(e.to_string())).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recreates containers through the Docker API from their inspected config.
+    /// Used for non-compose containers, or for all containers when compose mode is off.
+    async fn apply_with_api(&mut self, upgrades: &[&PendingUpgrade]) {
         // Inspect all containers before stopping any — preserves their config
         let mut specs: HashMap<String, ContainerSpec> = HashMap::new();
-        for &idx in &update_indices {
-            let u = &pending[idx];
+        for u in upgrades {
             match self.docker_client.inspect_for_recreate(&u.container_id).await {
-                Ok(spec) => { specs.insert(u.container_id.clone(), spec); }
+                Ok(spec) => {
+                    specs.insert(u.container_id.clone(), spec);
+                }
                 Err(e) => error!("Failed to inspect {}: {}", u.service_name, e),
             }
         }
 
-        // Pull all new images while everything is still running
-        for &idx in &update_indices {
-            let u = &pending[idx];
-            if let Err(e) = self.docker_client.pull_image(&u.image).await {
-                error!("Failed to pull image for {}: {}", u.service_name, e);
+        // Group by compose project, sort by dependency, restart in order
+        let mut groups: HashMap<Option<String>, Vec<&PendingUpgrade>> = HashMap::new();
+        for &u in upgrades {
+            // Never stop a container we could not capture a spec for.
+            if specs.contains_key(&u.container_id) {
+                groups.entry(u.compose_project.clone()).or_default().push(u);
             }
         }
 
-        // Phase 3: Group by compose project, sort by dependency, restart in order
-        let mut groups: HashMap<Option<String>, Vec<usize>> = HashMap::new();
-        for &idx in &update_indices {
-            groups.entry(pending[idx].compose_project.clone()).or_default().push(idx);
-        }
-
-        for (project, group_indices) in groups {
-            let group: Vec<&PendingUpgrade> = group_indices.iter().map(|&i| &pending[i]).collect();
+        for (project, group) in groups {
             let order = topological_sort(&group);
 
             if let Some(ref name) = project {
-                info!("Upgrading compose project '{}' ({} service(s))", name, group.len());
+                info!("Upgrading compose project '{}' via API ({} service(s))", name, group.len());
             }
 
             // Stop in reverse dependency order: dependents first, dependencies last
@@ -327,26 +429,75 @@ impl Rawrr {
             // Start in dependency order: dependencies first, dependents last
             for &i in &order {
                 let u = group[i];
-                match specs.get(&u.container_id) {
-                    Some(spec) => {
-                        if let Err(e) = self.docker_client.create_and_start(spec).await {
-                            error!("Failed to start {}: {}", u.service_name, e);
-                        } else {
-                            self.state.mark_upgraded(&u.service_name);
-                        }
+                let spec = &specs[&u.container_id];
+                match self.docker_client.create_and_start(spec).await {
+                    Ok(()) => self.finish_upgrade(u).await,
+                    Err(e) => {
+                        error!("Failed to start {}: {}", u.service_name, e);
+                        log_rollback_hint(u);
+                        self.notify(u, NotificationAction::UpdateFailed, Some(e.to_string())).await;
                     }
-                    None => error!("No spec for {}, skipping start", u.service_name),
                 }
             }
         }
+    }
 
-        if let Err(e) = self.state.save(&self.config.state_file) {
-            error!("Failed to save state after upgrades: {}", e);
+    async fn finish_upgrade(&mut self, u: &PendingUpgrade) {
+        info!(
+            "{}: upgraded image={} old_image_id={} new_digest={}",
+            u.service_name, u.image, u.current.image_id, u.new_digest
+        );
+        log_rollback_hint(u);
+        self.state.mark_upgraded(&u.service_name);
+        self.notify(u, NotificationAction::Update, None).await;
+    }
+
+    /// Sends a notification; returns true if it was delivered.
+    async fn notify(&self, u: &PendingUpgrade, action: NotificationAction, detail: Option<String>) -> bool {
+        let notification = Notification {
+            service_name: u.service_name.clone(),
+            image: u.image.clone(),
+            action,
+            detail,
+        };
+        match Notifier::send(&self.config.notifier, &notification).await {
+            Ok(()) => true,
+            Err(e) => {
+                error!("Failed to send notification for {}: {}", u.service_name, e);
+                false
+            }
         }
     }
-    
+
     fn get_container_policy(&self, labels: &HashMap<String, String>) -> Option<ContainerPolicy> {
         resolve_policy(labels.get(&self.config.label_policy)?)
+    }
+}
+
+/// Logged before anything is pulled or stopped, so the previous image is on
+/// record even if the upgrade dies halfway.
+fn log_upgrade_plan(u: &PendingUpgrade) {
+    info!(
+        "{}: upgrading image={} old_image_id={} old_repo_digest={} new_digest={}",
+        u.service_name,
+        u.image,
+        u.current.image_id,
+        u.current.repo_digest.as_deref().unwrap_or("none (image has no RepoDigests)"),
+        u.new_digest,
+    );
+}
+
+fn log_rollback_hint(u: &PendingUpgrade) {
+    let retag = format!("docker tag {} {}", u.current.image_id, u.image);
+    match &u.current.repo_digest {
+        Some(rd) => info!(
+            "{}: rollback: pin `image: {}`, or `{}` while the old image is still on disk",
+            u.service_name, rd, retag
+        ),
+        None => info!(
+            "{}: rollback: `{}` while the old image is still on disk (not pruned)",
+            u.service_name, retag
+        ),
     }
 }
 
@@ -451,10 +602,11 @@ mod tests {
             service_name: name.to_string(),
             container_id: String::new(),
             image: String::new(),
-            old_digest: String::new(),
+            current: ImageIdentity::default(),
             new_digest: String::new(),
             policy: ContainerPolicy::Update,
             compose_project: None,
+            compose: None,
             depends_on: depends_on.into_iter().map(|s| s.to_string()).collect(),
         }
     }

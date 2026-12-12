@@ -42,6 +42,18 @@ pub struct Config {
     /// When true, list containers and log their resolved policy, then stop without
     /// hitting any registry. Useful for verifying label changes.
     pub dry_run: bool,
+
+    /// Apply upgrades to compose-managed containers with `docker compose up`
+    /// instead of recreating them via the API. Needs the docker CLI + compose
+    /// plugin and the compose project mounted at the same path as on the host.
+    pub compose_up: bool,
+
+    /// Pass `--dry-run` to `docker compose up`: images are still pulled, but no
+    /// container is changed and the upgrade is retried on the next poll.
+    pub compose_dry_run: bool,
+
+    /// `--wait-timeout` for `docker compose up --wait` (seconds).
+    pub compose_wait_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -121,10 +133,12 @@ impl Config {
             &env::var("RAWRR_REGISTRY_CREDENTIALS").unwrap_or_default(),
         );
 
-        let dry_run = matches!(
-            env::var("RAWRR_DRY_RUN").as_deref(),
-            Ok("true") | Ok("1") | Ok("yes")
-        );
+        let dry_run = env_flag("RAWRR_DRY_RUN");
+        let compose_up = env_flag("RAWRR_COMPOSE_UP");
+        let compose_dry_run = env_flag("RAWRR_COMPOSE_DRY_RUN");
+        let compose_wait_timeout_secs = env::var("RAWRR_COMPOSE_WAIT_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "180".to_string())
+            .parse()?;
 
         Ok(Config {
             state_file,
@@ -140,6 +154,9 @@ impl Config {
             rate_limit_window_secs,
             registry_credentials,
             dry_run,
+            compose_up,
+            compose_dry_run,
+            compose_wait_timeout_secs,
         })
     }
     
@@ -150,6 +167,14 @@ impl Config {
     pub fn get_renotify_interval(&self) -> Duration {
         Duration::hours(self.renotify_interval_hours)
     }
+}
+
+fn env_flag(name: &str) -> bool {
+    is_truthy(env::var(name).ok().as_deref())
+}
+
+fn is_truthy(v: Option<&str>) -> bool {
+    matches!(v.map(str::to_ascii_lowercase).as_deref(), Some("true" | "1" | "yes"))
 }
 
 // Format: "docker.io=user:token,ghcr.io=user:ghp_token"
@@ -207,6 +232,17 @@ mod tests {
     }
 
     #[test]
+    fn test_is_truthy() {
+        assert!(is_truthy(Some("true")));
+        assert!(is_truthy(Some("TRUE")));
+        assert!(is_truthy(Some("1")));
+        assert!(is_truthy(Some("yes")));
+        assert!(!is_truthy(Some("false")));
+        assert!(!is_truthy(Some("")));
+        assert!(!is_truthy(None));
+    }
+
+    #[test]
     fn test_get_release_delay() {
         let config = Config {
             state_file: "/tmp/state.json".into(),
@@ -222,6 +258,9 @@ mod tests {
             rate_limit_window_secs: 3600,
             registry_credentials: Default::default(),
             dry_run: false,
+            compose_up: false,
+            compose_dry_run: false,
+            compose_wait_timeout_secs: 180,
         };
         assert_eq!(config.get_release_delay(), Duration::hours(6));
     }

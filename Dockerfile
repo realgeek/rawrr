@@ -1,3 +1,8 @@
+# Pin to the host's `docker compose version`: compose's config hash can differ
+# between versions, which would make it recreate services that haven't changed.
+ARG COMPOSE_VERSION=v5.8.1
+FROM docker/compose-bin:${COMPOSE_VERSION} AS compose
+
 FROM rust:alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /app
@@ -21,6 +26,7 @@ ARG GIT_COMMIT_HASH=unknown
 RUN GIT_COMMIT_HASH=${GIT_COMMIT_HASH} cargo build --release
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates docker-cli
+COPY --from=compose /docker-compose /usr/libexec/docker/cli-plugins/docker-compose
 COPY --from=builder /app/target/release/rawrr /usr/local/bin/
 ENTRYPOINT ["rawrr"]

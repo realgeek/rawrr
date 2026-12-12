@@ -5,10 +5,13 @@ A Rust-based Docker image update watcher that monitors your containers for new i
 ## Features
 
 - **Configurable Release Delay**: Only upgrade images that have been released for at least X hours (default: 6 hours). This prevents chasing unstable releases.
-- **Per-Container Update Policies**: Use Docker labels to control behavior per service:
-  - `rawrr.ignore=true` - Skip this container entirely
-  - `rawrr.notify=true` - Send notifications only, no auto-upgrade
-  - `rawrr.update=true` - Automatically pull and restart on update
+- **Per-Container Update Policies**: Set the `rawrr.policy` label on each container:
+  - `rawrr.policy=update` - Automatically pull and recreate on update
+  - `rawrr.policy=notify` - Send notifications only, no auto-upgrade
+  - `rawrr.policy=ignore` (or `false` / `off`) - Skip this container
+  - Containers without the label are not monitored
+- **Compose-Aware Upgrades**: Optionally upgrade compose-managed containers with `docker compose up`, so they are rebuilt from your compose file (network aliases, healthchecks and all)
+- **Rollback Record**: Every upgrade logs the full previous image ID and repo digest before anything is touched
 - **Configurable Renotify Interval**: For notify-only containers, control how often reminder notifications repeat (default: 24 hours) independently of the release delay
 - **Smart Polling**: Respects registry API rate limits and tracks poll history to avoid throttling
 - **Startup Delay**: Configurable delay before first poll (useful in orchestrated environments)
@@ -57,8 +60,9 @@ All configuration is done via environment variables:
 | `RAWRR_STARTUP_DELAY_SECS` | `30` | Seconds to wait before first poll |
 | `RAWRR_POLL_INTERVAL_SECS` | `3600` | Poll interval in seconds (1 hour) |
 | `RAWRR_RELEASE_DELAY_HOURS` | `6` | Hours to wait before upgrading after release |
-| `RAWRR_RENOTIFY_INTERVAL_HOURS` | `24` | Hours between repeat reminders for `rawrr.notify=true` containers (after the release delay has passed). `0` = remind on every poll |
+| `RAWRR_RENOTIFY_INTERVAL_HOURS` | `24` | Hours between repeat reminders for `rawrr.policy=notify` containers (after the release delay has passed). `0` = remind on every poll |
 | `RAWRR_STATE_FILE` | `/var/lib/rawrr/state.json` | Path to state persistence file |
+| `RAWRR_DRY_RUN` | `false` | List containers and their resolved policy, then stop without querying any registry |
 
 ### Docker Settings
 
@@ -66,13 +70,89 @@ All configuration is done via environment variables:
 |----------|---------|-------------|
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker daemon socket or TCP endpoint |
 
-### Label Names (Customize if needed)
+### Compose Mode
+
+By default rawrr recreates containers through the Docker API from `docker inspect`
+output. That copy is lossy: compose network aliases, healthchecks and other
+compose-only settings are dropped. With compose mode on, containers created by
+`docker compose up` are upgraded with `docker compose up` instead, so they are
+rebuilt from the compose file exactly as you defined them. Containers without
+compose labels still use the API path.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RAWRR_LABEL_IGNORE` | `rawrr.ignore` | Label name for ignoring containers |
-| `RAWRR_LABEL_NOTIFY` | `rawrr.notify` | Label name for notify-only mode |
-| `RAWRR_LABEL_UPDATE` | `rawrr.update` | Label name for auto-update mode |
+| `RAWRR_COMPOSE_UP` | `false` | Upgrade compose-managed containers with `docker compose up` |
+| `RAWRR_COMPOSE_DRY_RUN` | `false` | Pass `--dry-run` to compose: images are pulled, containers are left alone, the upgrade is retried next poll |
+| `RAWRR_COMPOSE_WAIT_TIMEOUT_SECS` | `180` | `--wait-timeout` for `docker compose up --wait` |
+
+Per poll, rawrr pulls every due image first; a failed pull skips that container.
+Then, per compose project, it runs `docker compose config --quiet` (if that fails,
+nothing is touched) followed by one call naming every service being upgraded:
+
+```
+docker compose -p <project> --project-directory <dir> -f <file>... \
+  up -d --no-build --pull never --wait --wait-timeout 180 <svc>...
+```
+
+There is no `--no-deps`: compose starts the named services in dependency order
+and makes sure their dependencies are up. If a dependent must restart whenever a
+dependency is recreated, declare it in compose with `depends_on: {svc: {restart: true}}`.
+
+Requirements:
+
+- The compose project directory must be mounted **at the same absolute path** as on
+  the host. Compose resolves `.env` and relative paths inside the rawrr container,
+  then hands those paths to the daemon, so they have to be real host paths.
+- `~` expands to the rawrr container's `$HOME`, not yours. That is harmless in
+  `build:` (skipped with `--no-build`, and not part of compose's config hash), but
+  `~` in `volumes:` or `env_file:` would resolve to the wrong host path. Use
+  absolute paths there, or set `HOME` on the rawrr service to match the host.
+- The image pins the compose plugin with the `COMPOSE_VERSION` build arg. Keep it
+  equal to the host's `docker compose version`; a different version can compute a
+  different config hash and recreate unchanged services.
+- `up` also applies any compose-file edits you have not applied yet to the
+  services involved. Run `docker compose up -d` yourself before enabling this.
+
+rawrr never upgrades its own container.
+
+```yaml
+  rawrr:
+    environment:
+      RAWRR_COMPOSE_UP: "true"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/me/stack:/home/me/stack:ro
+```
+
+### Rollback
+
+Before anything is pulled, every upgrade logs what the container was running:
+
+```
+INFO rawrr: dokuwiki: upgrading image=linuxserver/dokuwiki old_image_id=sha256:… old_repo_digest=linuxserver/dokuwiki@sha256:… new_digest=sha256:…
+INFO rawrr: dokuwiki: pulled new_image_id=sha256:… new_repo_digest=linuxserver/dokuwiki@sha256:…
+INFO rawrr: dokuwiki: upgraded image=linuxserver/dokuwiki old_image_id=sha256:… new_digest=sha256:…
+INFO rawrr: dokuwiki: rollback: pin `image: linuxserver/dokuwiki@sha256:…`, or `docker tag sha256:… linuxserver/dokuwiki` while the old image is still on disk
+```
+
+`old_repo_digest` is `none` for images that were never pulled from a registry; the
+old image ID still works until the image is pruned. Notifications only name the
+service and image and don't include digests.
+
+### Policy Label
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RAWRR_LABEL_POLICY` | `rawrr.policy` | Name of the label holding each container's policy (`update`, `notify`, `ignore`) |
+
+### Registry Credentials
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RAWRR_REGISTRY_CREDENTIALS` | (none) | Comma-separated `registry=username:token` pairs, e.g. `docker.io=me:dckr_pat_x,ghcr.io=me:ghp_x` |
+
+Anonymous access works, but Docker Hub rate-limits it. `docker.io` credentials also
+cover images with no registry prefix; `ghcr.io` credentials also cover `lscr.io`.
 
 ### Rate Limiting
 
@@ -105,13 +185,17 @@ RAWRR_NTFY_TOPIC=my-docker-updates
 RAWRR_NOTIFIER=""  # Or just omit it
 ```
 
+Notifications carry the service and image name only:
+
+- `ℹ️ <service> - Update Available` for `notify` containers
+- `🐳 <service> - Update Applied` once an `update` container has been recreated
+- `⚠️ <service> - Update Failed` with the error, when a pull or recreate fails
+
 ## Usage Examples
 
 ### Example 1: Basic Setup with Gotify
 
 ```yaml
-version: '3.8'
-
 services:
   rawrr:
     image: rawrr:latest
@@ -128,7 +212,7 @@ services:
   nginx:
     image: nginx:latest
     labels:
-      rawrr.update: "true"  # Auto-update after 6 hours
+      rawrr.policy: "update"  # Auto-update after 6 hours
     ports:
       - "80:80"
 ```
@@ -139,7 +223,7 @@ services:
 postgres:
   image: postgres:15
   labels:
-    rawrr.notify: "true"  # Only send notifications
+    rawrr.policy: "notify"  # Only send notifications
   environment:
     POSTGRES_PASSWORD: "secret"
 ```
@@ -159,7 +243,7 @@ This polls hourly but only upgrades images released 24+ hours ago.
 postgres:
   image: postgres:15
   labels:
-    rawrr.notify: "true"
+    rawrr.policy: "notify"
   environment:
     POSTGRES_PASSWORD: "secret"
 ```
@@ -195,8 +279,8 @@ services:
 
 2. **Decision Phase** (same as polling):
    - Check if image first-seen time > `RAWRR_RELEASE_DELAY_HOURS`
-   - If yes and container has `rawrr.update=true`, trigger upgrade
-   - If yes and container has `rawrr.notify=true`, send a reminder — repeating every `RAWRR_RENOTIFY_INTERVAL_HOURS` until the digest changes or the policy switches to `update`
+   - If yes and the container has `rawrr.policy=update`, trigger upgrade
+   - If yes and the container has `rawrr.policy=notify`, send a reminder — repeating every `RAWRR_RENOTIFY_INTERVAL_HOURS` until the digest changes or the policy switches to `update`
 
 ### Example Timeline
 
@@ -208,7 +292,7 @@ services:
         [No upgrade yet, only 1 hour < 6 hours]
 
 16:00 - Poll: nginx:latest = sha256:abc123 (same)
-        [6 hours elapsed! Upgrade and restart if rawrr.update=true]
+        [6 hours elapsed! Upgrade and restart if rawrr.policy=update]
         [Send notification]
 
 17:00 - Poll: nginx:latest = sha256:def456 (new release)
@@ -293,8 +377,6 @@ ls -la /var/lib/rawrr/
 
 ## Future Enhancements
 
-- [ ] Container restart implementation (pull new image, stop/start container)
-- [ ] Support for docker-compose orchestration
 - [ ] Additional notifiers (Slack, PagerDuty, email)
 - [ ] Webhook support for registries
 - [ ] WebUI for monitoring and control
