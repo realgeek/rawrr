@@ -66,6 +66,73 @@ All configuration is done via environment variables:
 |----------|---------|-------------|
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker daemon socket or TCP endpoint |
 
+### Compose Mode
+
+By default rawrr recreates containers through the Docker API from `docker inspect`
+output. That copy is lossy: compose network aliases, healthchecks and other
+compose-only settings are dropped. With compose mode on, containers created by
+`docker compose up` are upgraded with `docker compose up` instead, so they are
+rebuilt from the compose file exactly as you defined them. Containers without
+compose labels still use the API path.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RAWRR_COMPOSE_UP` | `false` | Upgrade compose-managed containers with `docker compose up` |
+| `RAWRR_COMPOSE_DRY_RUN` | `false` | Pass `--dry-run` to compose: images are pulled, containers are left alone, the upgrade is retried next poll |
+| `RAWRR_COMPOSE_WAIT_TIMEOUT_SECS` | `180` | `--wait-timeout` for `docker compose up --wait` |
+
+Per poll, rawrr pulls every due image first; a failed pull skips that container.
+Then, per compose project, it runs `docker compose config --quiet` (if that fails,
+nothing is touched) followed by one call naming every service being upgraded:
+
+```
+docker compose -p <project> --project-directory <dir> -f <file>... \
+  up -d --no-build --pull never --wait --wait-timeout 180 <svc>...
+```
+
+There is no `--no-deps`: compose starts the named services in dependency order
+and makes sure their dependencies are up. If a dependent must restart whenever a
+dependency is recreated, declare it in compose with `depends_on: {svc: {restart: true}}`.
+
+Requirements:
+
+- The compose project directory must be mounted **at the same absolute path** as on
+  the host. Compose resolves `.env` and relative paths inside the rawrr container,
+  then hands those paths to the daemon, so they have to be real host paths.
+- Set `HOME` to the host user's home if the compose file uses `~`.
+- The image pins the compose plugin with the `COMPOSE_VERSION` build arg. Keep it
+  equal to the host's `docker compose version`; a different version can compute a
+  different config hash and recreate unchanged services.
+- `up` also applies any compose-file edits you have not applied yet to the
+  services involved. Run `docker compose up -d` yourself before enabling this.
+
+rawrr never upgrades its own container.
+
+```yaml
+  rawrr:
+    environment:
+      RAWRR_COMPOSE_UP: "true"
+      HOME: /home/me
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/me/stack:/home/me/stack:ro
+```
+
+### Rollback
+
+Before anything is pulled, every upgrade logs what the container was running:
+
+```
+INFO rawrr: dokuwiki: upgrading image=linuxserver/dokuwiki old_image_id=sha256:… old_repo_digest=linuxserver/dokuwiki@sha256:… new_digest=sha256:…
+INFO rawrr: dokuwiki: pulled new_image_id=sha256:… new_repo_digest=linuxserver/dokuwiki@sha256:…
+INFO rawrr: dokuwiki: upgraded image=linuxserver/dokuwiki old_image_id=sha256:… new_digest=sha256:…
+INFO rawrr: dokuwiki: rollback: pin `image: linuxserver/dokuwiki@sha256:…`, or `docker tag sha256:… linuxserver/dokuwiki` while the old image is still on disk
+```
+
+`old_repo_digest` is `none` for images that were never pulled from a registry; the
+old image ID still works until the image is pruned. Notifications only name the
+service and image and don't include digests.
+
 ### Label Names (Customize if needed)
 
 | Variable | Default | Description |
@@ -293,8 +360,6 @@ ls -la /var/lib/rawrr/
 
 ## Future Enhancements
 
-- [ ] Container restart implementation (pull new image, stop/start container)
-- [ ] Support for docker-compose orchestration
 - [ ] Additional notifiers (Slack, PagerDuty, email)
 - [ ] Webhook support for registries
 - [ ] WebUI for monitoring and control
