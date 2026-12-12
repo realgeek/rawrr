@@ -99,7 +99,10 @@ Requirements:
 - The compose project directory must be mounted **at the same absolute path** as on
   the host. Compose resolves `.env` and relative paths inside the rawrr container,
   then hands those paths to the daemon, so they have to be real host paths.
-- Set `HOME` to the host user's home if the compose file uses `~`.
+- `~` expands to the rawrr container's `$HOME`, not yours. That is harmless in
+  `build:` (skipped with `--no-build`, and not part of compose's config hash), but
+  `~` in `volumes:` or `env_file:` would resolve to the wrong host path. Use
+  absolute paths there, or set `HOME` on the rawrr service to match the host.
 - The image pins the compose plugin with the `COMPOSE_VERSION` build arg. Keep it
   equal to the host's `docker compose version`; a different version can compute a
   different config hash and recreate unchanged services.
@@ -112,7 +115,6 @@ rawrr never upgrades its own container.
   rawrr:
     environment:
       RAWRR_COMPOSE_UP: "true"
-      HOME: /home/me
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /home/me/stack:/home/me/stack:ro
