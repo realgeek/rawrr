@@ -5,10 +5,13 @@ A Rust-based Docker image update watcher that monitors your containers for new i
 ## Features
 
 - **Configurable Release Delay**: Only upgrade images that have been released for at least X hours (default: 6 hours). This prevents chasing unstable releases.
-- **Per-Container Update Policies**: Use Docker labels to control behavior per service:
-  - `rawrr.ignore=true` - Skip this container entirely
-  - `rawrr.notify=true` - Send notifications only, no auto-upgrade
-  - `rawrr.update=true` - Automatically pull and restart on update
+- **Per-Container Update Policies**: Set the `rawrr.policy` label on each container:
+  - `rawrr.policy=update` - Automatically pull and recreate on update
+  - `rawrr.policy=notify` - Send notifications only, no auto-upgrade
+  - `rawrr.policy=ignore` (or `false` / `off`) - Skip this container
+  - Containers without the label are not monitored
+- **Compose-Aware Upgrades**: Optionally upgrade compose-managed containers with `docker compose up`, so they are rebuilt from your compose file (network aliases, healthchecks and all)
+- **Rollback Record**: Every upgrade logs the full previous image ID and repo digest before anything is touched
 - **Configurable Renotify Interval**: For notify-only containers, control how often reminder notifications repeat (default: 24 hours) independently of the release delay
 - **Smart Polling**: Respects registry API rate limits and tracks poll history to avoid throttling
 - **Startup Delay**: Configurable delay before first poll (useful in orchestrated environments)
@@ -57,8 +60,9 @@ All configuration is done via environment variables:
 | `RAWRR_STARTUP_DELAY_SECS` | `30` | Seconds to wait before first poll |
 | `RAWRR_POLL_INTERVAL_SECS` | `3600` | Poll interval in seconds (1 hour) |
 | `RAWRR_RELEASE_DELAY_HOURS` | `6` | Hours to wait before upgrading after release |
-| `RAWRR_RENOTIFY_INTERVAL_HOURS` | `24` | Hours between repeat reminders for `rawrr.notify=true` containers (after the release delay has passed). `0` = remind on every poll |
+| `RAWRR_RENOTIFY_INTERVAL_HOURS` | `24` | Hours between repeat reminders for `rawrr.policy=notify` containers (after the release delay has passed). `0` = remind on every poll |
 | `RAWRR_STATE_FILE` | `/var/lib/rawrr/state.json` | Path to state persistence file |
+| `RAWRR_DRY_RUN` | `false` | List containers and their resolved policy, then stop without querying any registry |
 
 ### Docker Settings
 
@@ -135,13 +139,20 @@ INFO rawrr: dokuwiki: rollback: pin `image: linuxserver/dokuwiki@sha256:…`, or
 old image ID still works until the image is pruned. Notifications only name the
 service and image and don't include digests.
 
-### Label Names (Customize if needed)
+### Policy Label
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RAWRR_LABEL_IGNORE` | `rawrr.ignore` | Label name for ignoring containers |
-| `RAWRR_LABEL_NOTIFY` | `rawrr.notify` | Label name for notify-only mode |
-| `RAWRR_LABEL_UPDATE` | `rawrr.update` | Label name for auto-update mode |
+| `RAWRR_LABEL_POLICY` | `rawrr.policy` | Name of the label holding each container's policy (`update`, `notify`, `ignore`) |
+
+### Registry Credentials
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RAWRR_REGISTRY_CREDENTIALS` | (none) | Comma-separated `registry=username:token` pairs, e.g. `docker.io=me:dckr_pat_x,ghcr.io=me:ghp_x` |
+
+Anonymous access works, but Docker Hub rate-limits it. `docker.io` credentials also
+cover images with no registry prefix; `ghcr.io` credentials also cover `lscr.io`.
 
 ### Rate Limiting
 
@@ -174,13 +185,17 @@ RAWRR_NTFY_TOPIC=my-docker-updates
 RAWRR_NOTIFIER=""  # Or just omit it
 ```
 
+Notifications carry the service and image name only:
+
+- `ℹ️ <service> - Update Available` for `notify` containers
+- `🐳 <service> - Update Applied` once an `update` container has been recreated
+- `⚠️ <service> - Update Failed` with the error, when a pull or recreate fails
+
 ## Usage Examples
 
 ### Example 1: Basic Setup with Gotify
 
 ```yaml
-version: '3.8'
-
 services:
   rawrr:
     image: rawrr:latest
@@ -197,7 +212,7 @@ services:
   nginx:
     image: nginx:latest
     labels:
-      rawrr.update: "true"  # Auto-update after 6 hours
+      rawrr.policy: "update"  # Auto-update after 6 hours
     ports:
       - "80:80"
 ```
@@ -208,7 +223,7 @@ services:
 postgres:
   image: postgres:15
   labels:
-    rawrr.notify: "true"  # Only send notifications
+    rawrr.policy: "notify"  # Only send notifications
   environment:
     POSTGRES_PASSWORD: "secret"
 ```
@@ -228,7 +243,7 @@ This polls hourly but only upgrades images released 24+ hours ago.
 postgres:
   image: postgres:15
   labels:
-    rawrr.notify: "true"
+    rawrr.policy: "notify"
   environment:
     POSTGRES_PASSWORD: "secret"
 ```
@@ -264,8 +279,8 @@ services:
 
 2. **Decision Phase** (same as polling):
    - Check if image first-seen time > `RAWRR_RELEASE_DELAY_HOURS`
-   - If yes and container has `rawrr.update=true`, trigger upgrade
-   - If yes and container has `rawrr.notify=true`, send a reminder — repeating every `RAWRR_RENOTIFY_INTERVAL_HOURS` until the digest changes or the policy switches to `update`
+   - If yes and the container has `rawrr.policy=update`, trigger upgrade
+   - If yes and the container has `rawrr.policy=notify`, send a reminder — repeating every `RAWRR_RENOTIFY_INTERVAL_HOURS` until the digest changes or the policy switches to `update`
 
 ### Example Timeline
 
@@ -277,7 +292,7 @@ services:
         [No upgrade yet, only 1 hour < 6 hours]
 
 16:00 - Poll: nginx:latest = sha256:abc123 (same)
-        [6 hours elapsed! Upgrade and restart if rawrr.update=true]
+        [6 hours elapsed! Upgrade and restart if rawrr.policy=update]
         [Send notification]
 
 17:00 - Poll: nginx:latest = sha256:def456 (new release)
