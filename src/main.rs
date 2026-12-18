@@ -12,6 +12,7 @@ mod docker;
 mod notifier;
 mod rate_limiter;
 mod state;
+mod systemd;
 
 use config::Config;
 use compose::ComposeProject;
@@ -39,6 +40,8 @@ struct PendingUpgrade {
     /// Set when the container was created by `docker compose up`.
     compose: Option<(ComposeProject, String)>,
     depends_on: Vec<String>,
+    /// Set when a systemd (Quadlet) unit owns the container (`PODMAN_SYSTEMD_UNIT`).
+    systemd_unit: Option<String>,
 }
 
 pub struct Rawrr {
@@ -47,6 +50,10 @@ pub struct Rawrr {
     state: RawrrState,
     rate_limiter: RateLimiter,
     own_container_id: Option<String>,
+    /// Notifications queued during a poll; sent as one message when it ends.
+    outbox: Vec<Notification>,
+    /// Notify-policy services in the outbox, marked notified once it is delivered.
+    awaiting_mark: Vec<String>,
 }
 
 impl Rawrr {
@@ -70,6 +77,8 @@ impl Rawrr {
             state,
             rate_limiter,
             own_container_id,
+            outbox: Vec::new(),
+            awaiting_mark: Vec::new(),
         })
     }
     
@@ -100,6 +109,10 @@ impl Rawrr {
         loop {
             self.poll_and_upgrade().await;
 
+            if self.config.dry_run {
+                break;
+            }
+
             tokio::select! {
                 _ = sleep(Duration::from_secs(self.config.poll_interval_secs)) => {}
                 _ = sigterm.recv() => { info!("Received SIGTERM, shutting down"); break; }
@@ -110,7 +123,34 @@ impl Rawrr {
         Ok(())
     }
     
+    /// Runs one poll, then sends a single summary notification for everything
+    /// that happened in it.
     async fn poll_and_upgrade(&mut self) {
+        self.poll_inner().await;
+        self.flush_notifications().await;
+    }
+
+    async fn flush_notifications(&mut self) {
+        let items = std::mem::take(&mut self.outbox);
+        let names = std::mem::take(&mut self.awaiting_mark);
+        if items.is_empty() {
+            return;
+        }
+        match Notifier::send_summary(&self.config.notifier, &items).await {
+            Ok(()) => {
+                for name in names {
+                    self.state.mark_notified(&name);
+                }
+            }
+            // Not marked notified, so the reminder is retried next poll.
+            Err(e) => error!("Failed to send summary notification: {}", e),
+        }
+        if let Err(e) = self.state.save(&self.config.state_file) {
+            error!("Failed to save state: {}", e);
+        }
+    }
+
+    async fn poll_inner(&mut self) {
         if !self.config.dry_run {
             let quiet_secs = self.config.poll_interval_secs.saturating_sub(5) as i64;
             let elapsed = (Utc::now() - self.state.last_poll_time).num_seconds();
@@ -263,6 +303,7 @@ impl Rawrr {
                 compose_project: container.labels.get("com.docker.compose.project").cloned(),
                 compose: compose::compose_target(&container.labels),
                 depends_on: parse_depends_on(&container.labels),
+                systemd_unit: systemd::unit_for(&container.labels),
             });
         }
 
@@ -284,9 +325,8 @@ impl Rawrr {
                 upgrade.current.repo_digest.as_deref().unwrap_or("none"),
                 upgrade.new_digest,
             );
-            if self.notify(upgrade, NotificationAction::NotifyOnly, None).await {
-                self.state.mark_notified(&upgrade.service_name);
-            }
+            self.notify(upgrade, NotificationAction::NotifyOnly, None);
+            self.awaiting_mark.push(upgrade.service_name.clone());
         }
 
         // Phase 3: Update-policy containers — record what is running, then pull
@@ -297,8 +337,7 @@ impl Rawrr {
             log_upgrade_plan(u);
             if let Err(e) = self.docker_client.pull_image(&u.image).await {
                 error!("{}: failed to pull {}: {}", u.service_name, u.image, e);
-                self.notify(u, NotificationAction::UpdateFailed, Some(format!("Pull failed: {}", e)))
-                    .await;
+                self.notify(u, NotificationAction::UpdateFailed, Some(format!("Pull failed: {}", e)));
                 continue;
             }
             match self.docker_client.get_local_image_identity(&u.image, &u.image).await {
@@ -320,16 +359,60 @@ impl Rawrr {
             return;
         }
 
-        let (via_compose, via_api): (Vec<&PendingUpgrade>, Vec<&PendingUpgrade>) = to_apply
+        // Systemd-owned containers are always restarted through their unit; recreating
+        // them via the API would leave systemd fighting a container it doesn't know.
+        let (via_systemd, rest): (Vec<&PendingUpgrade>, Vec<&PendingUpgrade>) =
+            to_apply.into_iter().partition(|u| u.systemd_unit.is_some());
+        let (via_compose, via_api): (Vec<&PendingUpgrade>, Vec<&PendingUpgrade>) = rest
             .into_iter()
             .partition(|u| self.config.compose_up && u.compose.is_some());
 
+        self.apply_with_systemd(&via_systemd).await;
         self.apply_with_compose(&via_compose).await;
         self.apply_with_api(&via_api).await;
 
         if let Err(e) = self.state.save(&self.config.state_file) {
             error!("Failed to save state after upgrades: {}", e);
         }
+    }
+
+    /// Restarts each container's systemd unit (the new image is already pulled).
+    /// systemd orders units and, for `Notify=healthy` ones, waits for the healthcheck.
+    /// If the restart fails, the old image is retagged and the unit restarted again.
+    async fn apply_with_systemd(&mut self, upgrades: &[&PendingUpgrade]) {
+        let timeout = Duration::from_secs(self.config.systemd_timeout_secs);
+        let user = self.config.systemd_user;
+        for &u in upgrades {
+            let unit = u.systemd_unit.as_deref().expect("partitioned on systemd_unit.is_some()");
+            info!("{}: restarting systemd unit {}", u.service_name, unit);
+            match systemd::restart(unit, user, timeout).await {
+                Ok(()) => self.finish_upgrade(u).await,
+                Err(e) => {
+                    error!("{}: upgrade failed: {}", u.service_name, e);
+                    log_rollback_hint(u);
+                    let detail = match self.systemd_rollback(u, unit, user, timeout).await {
+                        Ok(()) => format!("{}; rolled back to the previous image", e),
+                        Err(re) => {
+                            error!("{}: rollback failed: {}", u.service_name, re);
+                            format!("{}; rollback failed: {}", e, re)
+                        }
+                    };
+                    self.notify(u, NotificationAction::UpdateFailed, Some(detail));
+                }
+            }
+        }
+    }
+
+    async fn systemd_rollback(
+        &self,
+        u: &PendingUpgrade,
+        unit: &str,
+        user: bool,
+        timeout: Duration,
+    ) -> Result<()> {
+        warn!("{}: rolling back to {}", u.service_name, u.current.image_id);
+        self.docker_client.tag_image(&u.current.image_id, &u.image).await?;
+        systemd::restart(unit, user, timeout).await
     }
 
     /// One `docker compose up` per project, naming every service being upgraded
@@ -381,7 +464,7 @@ impl Rawrr {
                     error!("Compose upgrade of '{}' failed: {}", project.name, e);
                     for u in members {
                         log_rollback_hint(u);
-                        self.notify(u, NotificationAction::UpdateFailed, Some(e.to_string())).await;
+                        self.notify(u, NotificationAction::UpdateFailed, Some(e.to_string()));
                     }
                 }
             }
@@ -435,7 +518,7 @@ impl Rawrr {
                     Err(e) => {
                         error!("Failed to start {}: {}", u.service_name, e);
                         log_rollback_hint(u);
-                        self.notify(u, NotificationAction::UpdateFailed, Some(e.to_string())).await;
+                        self.notify(u, NotificationAction::UpdateFailed, Some(e.to_string()));
                     }
                 }
             }
@@ -449,24 +532,17 @@ impl Rawrr {
         );
         log_rollback_hint(u);
         self.state.mark_upgraded(&u.service_name);
-        self.notify(u, NotificationAction::Update, None).await;
+        self.notify(u, NotificationAction::Update, None);
     }
 
-    /// Sends a notification; returns true if it was delivered.
-    async fn notify(&self, u: &PendingUpgrade, action: NotificationAction, detail: Option<String>) -> bool {
-        let notification = Notification {
+    /// Queues a notification for the end-of-poll summary.
+    fn notify(&mut self, u: &PendingUpgrade, action: NotificationAction, detail: Option<String>) {
+        self.outbox.push(Notification {
             service_name: u.service_name.clone(),
             image: u.image.clone(),
             action,
             detail,
-        };
-        match Notifier::send(&self.config.notifier, &notification).await {
-            Ok(()) => true,
-            Err(e) => {
-                error!("Failed to send notification for {}: {}", u.service_name, e);
-                false
-            }
-        }
+        });
     }
 
     fn get_container_policy(&self, labels: &HashMap<String, String>) -> Option<ContainerPolicy> {
@@ -488,7 +564,7 @@ fn log_upgrade_plan(u: &PendingUpgrade) {
 }
 
 fn log_rollback_hint(u: &PendingUpgrade) {
-    let retag = format!("docker tag {} {}", u.current.image_id, u.image);
+    let retag = format!("podman tag {} {}", u.current.image_id, u.image);
     match &u.current.repo_digest {
         Some(rd) => info!(
             "{}: rollback: pin `image: {}`, or `{}` while the old image is still on disk",
@@ -607,6 +683,7 @@ mod tests {
             policy: ContainerPolicy::Update,
             compose_project: None,
             compose: None,
+            systemd_unit: None,
             depends_on: depends_on.into_iter().map(|s| s.to_string()).collect(),
         }
     }

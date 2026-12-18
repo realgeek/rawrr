@@ -1,0 +1,26 @@
+[Unit]
+Description=rawrr container update watcher
+After=podman.socket network-online.target
+Wants=network-online.target
+Requires=podman.socket
+
+[Service]
+# Native root service: it needs the rootful podman socket and `systemctl restart`.
+ExecStart=/usr/local/bin/rawrr
+EnvironmentFile=-/etc/rawrr/rawrr.env
+Environment=RAWRR_STATE_FILE=/var/lib/rawrr/state.json
+Environment=DOCKER_HOST=unix:///run/podman/podman.sock
+StateDirectory=rawrr
+Restart=on-failure
+# Root is needed for the podman socket and `systemctl restart`; narrow the rest.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

@@ -36,7 +36,8 @@ Copy `.env.example` to `.env` for local config; `Config::from_env` calls `dotenv
 | `src/docker.rs` | `DockerClient` (bollard): list/inspect containers, registry digest lookup with token cache, image pull, API-based recreate, `ImageIdentity` |
 | `src/compose.rs` | Compose-mode upgrades: derive `ComposeProject` from container labels, build and run `docker compose` commands, detect rawrr's own container |
 | `src/state.rs` | JSON state file: per-service digest, `first_seen`, `last_notified` |
-| `src/notifier.rs` | Gotify/ntfy notifications (service and image name only, no digests) |
+| `src/notifier.rs` | Builds one per-poll summary (`summarize`) and sends it via Gotify/ntfy (service and image name only, no digests) |
+| `src/systemd.rs` | Podman Quadlet upgrades: `PODMAN_SYSTEMD_UNIT` label → `systemctl restart <unit>`, retag + restart on failure |
 | `src/rate_limiter.rs` | Sliding-window limit on polls |
 
 Each poll cycle (`Rawrr::poll_and_upgrade`):
@@ -49,8 +50,9 @@ Each poll cycle (`Rawrr::poll_and_upgrade`):
 6. Notify-policy containers: log + notify.
 7. Update-policy containers: log the old image ID/repo digest (rollback record), pull the new image (a failed pull drops the container from this round), then apply:
    - **Compose mode** (`RAWRR_COMPOSE_UP=true` and compose labels present): per project, `docker compose config --quiet`, then one `docker compose up -d --no-build --pull never --wait <svcs>`. No `--no-deps`, so compose orders services and brings up dependencies.
+   - **Systemd mode** (container has `PODMAN_SYSTEMD_UNIT`): restart the unit; on failure retag the old image ID onto the image ref and restart again. Always wins over compose/API.
    - **API mode** (otherwise): inspect, stop/remove in reverse dependency order, recreate from the inspected config in dependency order. This drops compose-only settings such as network aliases and healthchecks.
-8. Send Update / UpdateFailed notifications after the result, `mark_upgraded`, save state.
+8. `mark_upgraded` per container and queue Update / UpdateFailed / NotifyOnly entries. At the end of the poll, `flush_notifications` sends **one** summary message and marks notify-policy services notified only if it was delivered.
 
 ## Conventions
 

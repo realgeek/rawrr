@@ -345,6 +345,26 @@ RAWRR_RATE_LIMIT_MAX_POLLS=200       # More aggressive
 RAWRR_RATE_LIMIT_WINDOW_SECS=3600    # Different window
 ```
 
+## Podman / Quadlet
+
+Rawrr talks to Podman through its Docker-compatible API socket
+(`DOCKER_HOST=unix:///run/podman/podman.sock`; if unset, `CONTAINER_HOST` is tried, then
+that socket if it exists, then Docker's). Enable it with `systemctl enable --now podman.socket`.
+
+Containers owned by a systemd unit (Quadlet sets `PODMAN_SYSTEMD_UNIT=<unit>` on them) are
+never recreated through the API. After `RAWRR_RELEASE_DELAY_HOURS` has passed, rawrr pulls
+the new image and runs `systemctl restart <unit>`. For `Notify=healthy` units that only
+succeeds once the new container is healthy. If it fails, rawrr retags the previous image
+back onto the image reference, restarts the unit again, and sends an UpdateFailed
+notification. Set the policy with `Label=rawrr.policy=update|notify|ignore` in the `.container` file.
+
+Run rawrr as a native root service, not in a container (see `contrib/rawrr.service`).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RAWRR_SYSTEMD_TIMEOUT_SECS` | `300` | Max wait for `systemctl restart` |
+| `RAWRR_SYSTEMD_USER` | `false` | Use `systemctl --user` (rootless podman) |
+
 ## Troubleshooting
 
 ### "Rate limit exceeded"
@@ -385,4 +405,3 @@ ls -la /var/lib/rawrr/
 ## License
 
 MIT
-

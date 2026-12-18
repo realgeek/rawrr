@@ -275,6 +275,23 @@ impl DockerClient {
         Ok(())
     }
 
+    /// Points `image_ref` (e.g. `repo/app:tag`) at the local image `image_id`.
+    /// Used to roll a systemd-managed container back to the image it was running,
+    /// since its unit resolves the image by tag on every start.
+    pub async fn tag_image(&self, image_id: &str, image_ref: &str) -> Result<()> {
+        use bollard::image::TagImageOptions;
+        if image_ref.contains('@') {
+            return Err(anyhow!("{} is pinned by digest, nothing to retag", image_ref));
+        }
+        let repo = strip_tag(image_ref);
+        let tag = image_ref[repo.len()..].trim_start_matches(':');
+        let tag = if tag.is_empty() { "latest" } else { tag };
+        self.docker
+            .tag_image(image_id, Some(TagImageOptions { repo, tag }))
+            .await?;
+        Ok(())
+    }
+
     /// Inspects a running container and captures everything needed to recreate it.
     /// Must be called before the container is stopped.
     pub async fn inspect_for_recreate(&self, container_id: &str) -> Result<ContainerSpec> {
@@ -653,6 +670,13 @@ mod tests {
     fn test_select_repo_digest_falls_back_to_first() {
         let digests = vec!["a/b@sha256:555".to_string()];
         assert_eq!(select_repo_digest(&digests, "c/d:1").as_deref(), Some("a/b@sha256:555"));
+    }
+
+    #[test]
+    fn test_tag_split() {
+        let r = "reg.example.com:5000/app:v2";
+        assert_eq!(&r[strip_tag(r).len()..], ":v2");
+        assert_eq!(&"nginx"[strip_tag("nginx").len()..], "");
     }
 
     #[test]

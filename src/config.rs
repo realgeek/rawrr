@@ -54,6 +54,14 @@ pub struct Config {
 
     /// `--wait-timeout` for `docker compose up --wait` (seconds).
     pub compose_wait_timeout_secs: u64,
+
+    /// Use `systemctl --user` instead of the system manager when restarting
+    /// containers that belong to a systemd (Quadlet) unit.
+    pub systemd_user: bool,
+
+    /// How long to wait for `systemctl restart` (which, for `Notify=healthy`
+    /// units, includes the healthcheck passing).
+    pub systemd_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +102,8 @@ impl Config {
             .parse()?;
 
         let docker_host = env::var("DOCKER_HOST")
-            .unwrap_or_else(|_| "unix:///var/run/docker.sock".to_string());
+            .or_else(|_| env::var("CONTAINER_HOST"))
+            .unwrap_or_else(|_| default_socket(|p| std::path::Path::new(p).exists()));
         
         let label_policy = env::var("RAWRR_LABEL_POLICY")
             .unwrap_or_else(|_| "rawrr.policy".to_string());
@@ -140,6 +149,11 @@ impl Config {
             .unwrap_or_else(|_| "180".to_string())
             .parse()?;
 
+        let systemd_user = env_flag("RAWRR_SYSTEMD_USER");
+        let systemd_timeout_secs = env::var("RAWRR_SYSTEMD_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "300".to_string())
+            .parse()?;
+
         Ok(Config {
             state_file,
             startup_delay_secs,
@@ -157,6 +171,8 @@ impl Config {
             compose_up,
             compose_dry_run,
             compose_wait_timeout_secs,
+            systemd_user,
+            systemd_timeout_secs,
         })
     }
     
@@ -166,6 +182,16 @@ impl Config {
 
     pub fn get_renotify_interval(&self) -> Duration {
         Duration::hours(self.renotify_interval_hours)
+    }
+}
+
+/// Podman's API socket when present, otherwise Docker's.
+fn default_socket(exists: impl Fn(&str) -> bool) -> String {
+    const PODMAN: &str = "/run/podman/podman.sock";
+    if exists(PODMAN) {
+        format!("unix://{}", PODMAN)
+    } else {
+        "unix:///var/run/docker.sock".to_string()
     }
 }
 
@@ -232,6 +258,12 @@ mod tests {
     }
 
     #[test]
+    fn test_default_socket() {
+        assert_eq!(default_socket(|_| true), "unix:///run/podman/podman.sock");
+        assert_eq!(default_socket(|_| false), "unix:///var/run/docker.sock");
+    }
+
+    #[test]
     fn test_is_truthy() {
         assert!(is_truthy(Some("true")));
         assert!(is_truthy(Some("TRUE")));
@@ -261,6 +293,8 @@ mod tests {
             compose_up: false,
             compose_dry_run: false,
             compose_wait_timeout_secs: 180,
+            systemd_user: false,
+            systemd_timeout_secs: 300,
         };
         assert_eq!(config.get_release_delay(), Duration::hours(6));
     }

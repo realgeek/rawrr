@@ -19,17 +19,72 @@ pub enum NotificationAction {
     UpdateFailed,
 }
 
+/// One message covering a whole poll cycle.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub title: String,
+    pub message: String,
+    pub priority: u8,
+}
+
+/// Builds the single per-poll message. Returns None if there is nothing to say.
+/// Image IDs/digests are deliberately left out; they are logged in full instead.
+pub fn summarize(items: &[Notification]) -> Option<Summary> {
+    if items.is_empty() {
+        return None;
+    }
+    let count = |a| items.iter().filter(|n| n.action == a).count();
+    let (updated, failed, available) = (
+        count(NotificationAction::Update),
+        count(NotificationAction::UpdateFailed),
+        count(NotificationAction::NotifyOnly),
+    );
+
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{} failed", failed));
+    }
+    if updated > 0 {
+        parts.push(format!("{} updated", updated));
+    }
+    if available > 0 {
+        parts.push(format!("{} available", available));
+    }
+    let icon = if failed > 0 { "⚠️" } else if updated > 0 { "🐾" } else { "ℹ️" };
+    let title = format!("{} rawrr: {}", icon, parts.join(", "));
+
+    let mut sections = Vec::new();
+    for (action, heading) in [
+        (NotificationAction::UpdateFailed, "Failed"),
+        (NotificationAction::Update, "Updated"),
+        (NotificationAction::NotifyOnly, "Update available"),
+    ] {
+        let lines: Vec<String> = items
+            .iter()
+            .filter(|n| n.action == action)
+            .map(|n| match &n.detail {
+                Some(d) => format!("• {} ({}): {}", n.service_name, n.image, d),
+                None => format!("• {} ({})", n.service_name, n.image),
+            })
+            .collect();
+        if !lines.is_empty() {
+            sections.push(format!("{}:\n{}", heading, lines.join("\n")));
+        }
+    }
+
+    let priority = if failed > 0 { 8 } else if updated > 0 { 5 } else { 3 };
+    Some(Summary { title, message: sections.join("\n\n"), priority })
+}
+
 pub struct Notifier;
 
 impl Notifier {
-    pub async fn send(config: &NotifierConfig, notification: &Notification) -> Result<()> {
+    /// Sends one message summarising `items`; a no-op when `items` is empty.
+    pub async fn send_summary(config: &NotifierConfig, items: &[Notification]) -> Result<()> {
+        let Some(summary) = summarize(items) else { return Ok(()) };
         match config {
-            NotifierConfig::Gotify { url, token } => {
-                send_gotify(url, token, notification).await
-            }
-            NotifierConfig::Ntfy { url, topic } => {
-                send_ntfy(url, topic, notification).await
-            }
+            NotifierConfig::Gotify { url, token } => send_gotify(url, token, &summary).await,
+            NotifierConfig::Ntfy { url, topic } => send_ntfy(url, topic, &summary).await,
             NotifierConfig::None => {
                 debug!("Notifier disabled, skipping notification");
                 Ok(())
@@ -38,108 +93,93 @@ impl Notifier {
     }
 }
 
-async fn send_gotify(url: &str, token: &str, notification: &Notification) -> Result<()> {
-    let title = title(notification);
-    let message = body(notification);
-
+async fn send_gotify(url: &str, token: &str, summary: &Summary) -> Result<()> {
     let payload = serde_json::json!({
-        "title": title,
-        "message": message,
-        "priority": match notification.action {
-            NotificationAction::UpdateFailed => 8,
-            NotificationAction::Update => 5,
-            NotificationAction::NotifyOnly => 3,
-        }
+        "title": summary.title,
+        "message": summary.message,
+        "priority": summary.priority,
     });
-    
+
     let client = reqwest::Client::new();
     let url = format!("{}/message?token={}", url.trim_end_matches('/'), token);
-    
     let response = client.post(&url).json(&payload).send().await?;
-    
+
     if !response.status().is_success() {
         warn!("Failed to send Gotify notification: {}", response.status());
         return Err(anyhow::anyhow!("Gotify notification failed: {}", response.status()));
     }
-    
-    debug!("Sent Gotify notification for {}", notification.service_name);
+    debug!("Sent Gotify notification: {}", summary.title);
     Ok(())
 }
 
-async fn send_ntfy(url: &str, topic: &str, notification: &Notification) -> Result<()> {
-    let title = title(notification);
-    let message = body(notification);
-
+async fn send_ntfy(url: &str, topic: &str, summary: &Summary) -> Result<()> {
     let client = reqwest::Client::new();
     let url = format!("{}/{}", url.trim_end_matches('/'), topic);
-    
     let response = client
         .post(&url)
-        .header("Title", &title)
-        .body(message)
+        .header("Title", &summary.title)
+        .body(summary.message.clone())
         .send()
         .await?;
-    
+
     if !response.status().is_success() {
         warn!("Failed to send ntfy notification: {}", response.status());
         return Err(anyhow::anyhow!("ntfy notification failed: {}", response.status()));
     }
-    
-    debug!("Sent ntfy notification for {}", notification.service_name);
+    debug!("Sent ntfy notification: {}", summary.title);
     Ok(())
-}
-
-fn title(n: &Notification) -> String {
-    match n.action {
-        NotificationAction::Update => format!("🐳 {} - Update Applied", n.service_name),
-        NotificationAction::NotifyOnly => format!("ℹ️ {} - Update Available", n.service_name),
-        NotificationAction::UpdateFailed => format!("⚠️ {} - Update Failed", n.service_name),
-    }
-}
-
-// Image IDs/digests are deliberately left out; they are logged in full instead.
-fn body(n: &Notification) -> String {
-    match &n.detail {
-        Some(d) => format!("Image: {}\n{}", n.image, d),
-        None => format!("Image: {}", n.image),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn n(action: NotificationAction, detail: Option<&str>) -> Notification {
+    fn n(name: &str, action: NotificationAction, detail: Option<&str>) -> Notification {
         Notification {
-            service_name: "plex".into(),
-            image: "plexinc/pms-docker:latest".into(),
+            service_name: name.into(),
+            image: format!("{}:latest", name),
             action,
             detail: detail.map(str::to_string),
         }
     }
 
     #[test]
-    fn test_titles() {
-        assert_eq!(title(&n(NotificationAction::Update, None)), "🐳 plex - Update Applied");
-        assert_eq!(title(&n(NotificationAction::NotifyOnly, None)), "ℹ️ plex - Update Available");
-        assert_eq!(title(&n(NotificationAction::UpdateFailed, None)), "⚠️ plex - Update Failed");
+    fn test_empty_is_none() {
+        assert_eq!(summarize(&[]), None);
     }
 
     #[test]
-    fn test_body_without_detail() {
-        assert_eq!(body(&n(NotificationAction::Update, None)), "Image: plexinc/pms-docker:latest");
+    fn test_single_update() {
+        let s = summarize(&[n("plex", NotificationAction::Update, None)]).unwrap();
+        assert_eq!(s.title, "🐾 rawrr: 1 updated");
+        assert_eq!(s.message, "Updated:\n• plex (plex:latest)");
+        assert_eq!(s.priority, 5);
     }
 
     #[test]
-    fn test_body_with_detail() {
+    fn test_mixed_summary() {
+        let s = summarize(&[
+            n("a", NotificationAction::NotifyOnly, None),
+            n("b", NotificationAction::Update, None),
+            n("c", NotificationAction::UpdateFailed, Some("restart failed; rolled back")),
+        ])
+        .unwrap();
+        assert_eq!(s.title, "⚠️ rawrr: 1 failed, 1 updated, 1 available");
+        assert_eq!(s.priority, 8);
         assert_eq!(
-            body(&n(NotificationAction::UpdateFailed, Some("compose exited 1"))),
-            "Image: plexinc/pms-docker:latest\ncompose exited 1"
+            s.message,
+            "Failed:\n• c (c:latest): restart failed; rolled back\n\nUpdated:\n• b (b:latest)\n\nUpdate available:\n• a (a:latest)"
         );
     }
 
     #[test]
-    fn test_body_contains_no_digest() {
-        assert!(!body(&n(NotificationAction::Update, None)).contains("sha256"));
+    fn test_notify_only_priority() {
+        assert_eq!(summarize(&[n("a", NotificationAction::NotifyOnly, None)]).unwrap().priority, 3);
+    }
+
+    #[test]
+    fn test_summary_contains_no_digest() {
+        let s = summarize(&[n("a", NotificationAction::Update, None)]).unwrap();
+        assert!(!s.message.contains("sha256"));
     }
 }
