@@ -272,11 +272,11 @@ impl Rawrr {
                 Ok(id) => id,
                 Err(e) => {
                     warn!("Could not inspect local image for {}: {}", service_name, e);
-                    ImageIdentity { image_id: container.image_id.clone(), repo_digest: None }
+                    ImageIdentity { image_id: container.image_id.clone(), ..Default::default() }
                 }
             };
 
-            if current.digest() == Some(digest.as_str()) {
+            if current.has_digest(&digest) {
                 debug!("{} already running {}, skipping", service_name, short_digest(&digest));
                 continue;
             }

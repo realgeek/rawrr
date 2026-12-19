@@ -25,9 +25,18 @@ pub struct ImageIdentity {
     /// Matching RepoDigests entry, e.g. `linuxserver/dokuwiki@sha256:…`. None for
     /// images that were built locally or never pulled from a registry.
     pub repo_digest: Option<String>,
+    /// Every `sha256:…` the local image is known by for this repository. A multi-arch
+    /// image carries both the index digest (what the registry reports in
+    /// Docker-Content-Digest) and the platform manifest digest, and podman lists both.
+    pub known_digests: Vec<String>,
 }
 
 impl ImageIdentity {
+    /// True if `digest` (as reported by the registry) is any digest this image is known by.
+    pub fn has_digest(&self, digest: &str) -> bool {
+        self.digest() == Some(digest) || self.known_digests.iter().any(|d| d == digest)
+    }
+
     /// The `sha256:…` part of `repo_digest`, comparable with registry digests.
     pub fn digest(&self) -> Option<&str> {
         self.repo_digest.as_deref().and_then(|d| d.split_once('@')).map(|(_, d)| d)
@@ -242,6 +251,7 @@ impl DockerClient {
         Ok(ImageIdentity {
             image_id: info.id.unwrap_or_else(|| image_id_or_ref.to_string()),
             repo_digest: select_repo_digest(&repo_digests, image_ref),
+            known_digests: select_digests(&repo_digests, image_ref),
         })
     }
 
@@ -499,6 +509,17 @@ pub(crate) fn select_repo_digest(repo_digests: &[String], image_ref: &str) -> Op
         .cloned()
 }
 
+/// All `sha256:…` digests in `repo_digests` that belong to `image_ref`'s repository.
+pub(crate) fn select_digests(repo_digests: &[String], image_ref: &str) -> Vec<String> {
+    let want = repo_key(strip_tag(image_ref));
+    repo_digests
+        .iter()
+        .filter_map(|d| d.split_once('@'))
+        .filter(|(name, _)| repo_key(name) == want)
+        .map(|(_, digest)| digest.to_string())
+        .collect()
+}
+
 /// Normalised (registry, repository) for a reference with no tag or digest.
 fn repo_key(name: &str) -> Option<(String, String)> {
     // A dummy tag keeps parse_image_ref from mistaking a registry port for a tag.
@@ -680,6 +701,24 @@ mod tests {
     }
 
     #[test]
+    fn test_has_digest_matches_index_and_manifest() {
+        // podman lists both the platform manifest and the index digest for a multi-arch pull;
+        // the registry reports the index digest.
+        let digests = vec![
+            "ghcr.io/o/app@sha256:aaa".to_string(),
+            "ghcr.io/o/app@sha256:bbb".to_string(),
+        ];
+        let id = ImageIdentity {
+            image_id: "sha256:img".into(),
+            repo_digest: select_repo_digest(&digests, "ghcr.io/o/app:2.11"),
+            known_digests: select_digests(&digests, "ghcr.io/o/app:2.11"),
+        };
+        assert_eq!(id.digest(), Some("sha256:aaa"));
+        assert!(id.has_digest("sha256:bbb"));
+        assert!(!id.has_digest("sha256:ccc"));
+    }
+
+    #[test]
     fn test_select_repo_digest_empty() {
         assert!(select_repo_digest(&[], "nginx").is_none());
     }
@@ -687,6 +726,7 @@ mod tests {
     #[test]
     fn test_image_identity_digest() {
         let id = ImageIdentity {
+            known_digests: vec![],
             image_id: "sha256:id".into(),
             repo_digest: Some("nginx@sha256:abc".into()),
         };
