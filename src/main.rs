@@ -95,13 +95,18 @@ impl Rawrr {
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sigint = signal(SignalKind::interrupt())?;
 
-        info!(
-            "Waiting {} seconds before first poll...",
-            self.config.startup_delay_secs
+        // Wait out the rest of the poll interval too, if the last poll was recent (e.g. rawrr
+        // was just restarted), but never less than the startup delay.
+        let initial_wait = initial_wait_secs(
+            self.config.startup_delay_secs,
+            self.config.poll_interval_secs,
+            (Utc::now() - self.state.last_poll_time).num_seconds(),
+            self.config.dry_run,
         );
+        info!("Waiting {} seconds before first poll...", initial_wait);
 
         tokio::select! {
-            _ = sleep(Duration::from_secs(self.config.startup_delay_secs)) => {}
+            _ = sleep(Duration::from_secs(initial_wait)) => {}
             _ = sigterm.recv() => { info!("Received SIGTERM, shutting down"); return Ok(()); }
             _ = sigint.recv() =>  { info!("Received SIGINT, shutting down");  return Ok(()); }
         }
@@ -154,7 +159,7 @@ impl Rawrr {
         if !self.config.dry_run {
             let quiet_secs = self.config.poll_interval_secs.saturating_sub(5) as i64;
             let elapsed = (Utc::now() - self.state.last_poll_time).num_seconds();
-            if elapsed < quiet_secs {
+            if (0..quiet_secs).contains(&elapsed) {
                 info!(
                     "Last poll was {}s ago, quiet period is {}s — skipping",
                     elapsed, quiet_secs
@@ -659,6 +664,24 @@ fn topological_sort(upgrades: &[&PendingUpgrade]) -> Vec<usize> {
     order
 }
 
+/// Seconds to wait before the first poll: the startup delay, or the time left until the
+/// poll interval (minus the 5 s slack `poll_inner` allows) has passed since the last
+/// poll, whichever is longer. `elapsed_secs` is the time since the last poll (negative if
+/// the recorded poll time is in the future, which is ignored).
+fn initial_wait_secs(startup_delay: u64, poll_interval: u64, elapsed_secs: i64, dry_run: bool) -> u64 {
+    if dry_run {
+        return startup_delay;
+    }
+    // A negative elapsed time means last_poll_time is in the future (clock stepped back, or a
+    // state file from another host). Don't trust it: poll after the startup delay.
+    if elapsed_secs < 0 {
+        return startup_delay;
+    }
+    let quiet = poll_interval.saturating_sub(5) as i64;
+    let remaining = (quiet - elapsed_secs).max(0) as u64;
+    startup_delay.max(remaining)
+}
+
 fn short_digest(digest: &str) -> &str {
     let hash_start = digest.find(':').map(|i| i + 1).unwrap_or(0);
     let end = (hash_start + 12).min(digest.len());
@@ -798,6 +821,21 @@ mod tests {
     fn test_short_digest_without_prefix() {
         let digest = "abcdefghijklmnopqrstuvwxyz";
         assert_eq!(short_digest(digest), "abcdefghijkl");
+    }
+
+    #[test]
+    fn test_initial_wait_respects_startup_delay_and_interval() {
+        // never polled (epoch): huge elapsed, only the startup delay applies
+        assert_eq!(initial_wait_secs(30, 3600, 1_800_000_000, false), 30);
+        // polled 3318s ago: wait out the remaining 3595-3318, which beats the 30s startup delay
+        assert_eq!(initial_wait_secs(30, 3600, 3318, false), 277);
+        // polled 3580s ago: remaining 15s is shorter than the startup delay
+        assert_eq!(initial_wait_secs(30, 3600, 3580, false), 30);
+        // last poll "in the future" (clock stepped back / foreign state file): don't stall on it
+        assert_eq!(initial_wait_secs(30, 3600, -50, false), 30);
+        assert_eq!(initial_wait_secs(30, 3600, -172_800, false), 30);
+        // dry-run always polls after the startup delay
+        assert_eq!(initial_wait_secs(30, 3600, 10, true), 30);
     }
 
     #[test]
