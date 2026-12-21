@@ -14,7 +14,7 @@ A Rust-based Docker image update watcher that monitors your containers for new i
 - **Rollback Record**: Every upgrade logs the full previous image ID and repo digest before anything is touched
 - **Configurable Renotify Interval**: For notify-only containers, control how often reminder notifications repeat (default: 24 hours) independently of the release delay
 - **Smart Polling**: Respects registry API rate limits and tracks poll history to avoid throttling
-- **Startup Delay**: Configurable delay before first poll (useful in orchestrated environments)
+- **Startup Delay**: Configurable minimum delay before first poll (useful in orchestrated environments). After a restart, rawrr also waits out the rest of the poll interval since the last recorded poll, so restarts neither trigger an early poll nor push the next one a full interval out
 - **Flexible Notifications**: Support for both Gotify and ntfy with easy future expansion
 - **State Tracking**: Remembers image digests and first-seen timestamps across restarts
 - **Multi-Registry Support**: Works with Docker Hub, GitHub Container Registry, and generic OCI registries
@@ -57,7 +57,7 @@ All configuration is done via environment variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RAWRR_STARTUP_DELAY_SECS` | `30` | Seconds to wait before first poll |
+| `RAWRR_STARTUP_DELAY_SECS` | `30` | Minimum seconds to wait before first poll. The actual wait is the longer of this and the time left in the poll interval since the last poll (a `last_poll_time` in the future is ignored) |
 | `RAWRR_POLL_INTERVAL_SECS` | `3600` | Poll interval in seconds (1 hour) |
 | `RAWRR_RELEASE_DELAY_HOURS` | `6` | Hours to wait before upgrading after release |
 | `RAWRR_RENOTIFY_INTERVAL_HOURS` | `24` | Hours between repeat reminders for `rawrr.policy=notify` containers (after the release delay has passed). `0` = remind on every poll |
@@ -363,6 +363,7 @@ Run rawrr as a native root service, not in a container (see `contrib/rawrr.servi
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RAWRR_SYSTEMD_TIMEOUT_SECS` | `300` | Max wait for `systemctl restart` |
+| `RAWRR_SYSTEMD_PREWARM_TIMEOUT_SECS` | `3600` | Before restarting a Quadlet unit whose container has a `UIDMap`, build the new image's remapped layers with a throwaway `podman create` while the old container still runs (0 = off) |
 | `RAWRR_SYSTEMD_USER` | `false` | Use `systemctl --user` (rootless podman) |
 
 ## Troubleshooting

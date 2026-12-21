@@ -42,11 +42,12 @@ Copy `.env.example` to `.env` for local config; `Config::from_env` calls `dotenv
 
 Each poll cycle (`Rawrr::poll_and_upgrade`):
 
-1. Skip if inside the quiet period since `last_poll_time`, or if the rate limiter refuses.
+0. Startup (`run`): wait `initial_wait_secs` = max(`RAWRR_STARTUP_DELAY_SECS`, time left in the poll interval since `last_poll_time`) before the first poll. A `last_poll_time` in the future (clock stepped back, foreign state file) counts as "not recent".
+1. Skip if inside the quiet period since `last_poll_time` (`0 <= elapsed < interval - 5s`), or if the rate limiter refuses.
 2. List running containers. Policy comes from the `rawrr.policy` label (`update`, `notify`, `ignore`/`false`/`off`); containers without it are skipped.
 3. For each, fetch the registry digest and update state. A new digest resets `first_seen`.
 4. `should_upgrade` / `should_notify` gate on `RAWRR_RELEASE_DELAY_HOURS` since `first_seen` (and `RAWRR_RENOTIFY_INTERVAL_HOURS` for notify).
-5. Compare against the running image's `ImageIdentity` (local image ID + matching RepoDigest); skip if already current. Never upgrade rawrr's own container.
+5. Compare against the running image's `ImageIdentity` (local image ID + every RepoDigest for the image's repository, `known_digests`); skip if the registry digest matches any of them. Multi-arch images carry both the platform manifest digest and the index digest (podman lists both; the registry reports the index digest), so comparing only one made rawrr re-pull and restart forever. Never upgrade rawrr's own container.
 6. Notify-policy containers: log + notify.
 7. Update-policy containers: log the old image ID/repo digest (rollback record), pull the new image (a failed pull drops the container from this round), then apply:
    - **Compose mode** (`RAWRR_COMPOSE_UP=true` and compose labels present): per project, `docker compose config --quiet`, then one `docker compose up -d --no-build --pull never --wait <svcs>`. No `--no-deps`, so compose orders services and brings up dependencies.
