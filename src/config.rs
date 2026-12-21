@@ -62,6 +62,10 @@ pub struct Config {
     /// How long to wait for `systemctl restart` (which, for `Notify=healthy`
     /// units, includes the healthcheck passing).
     pub systemd_timeout_secs: u64,
+
+    /// Max time to spend pre-building a Quadlet container's remapped image layers
+    /// (user-namespace `UIDMap`) before restarting its unit. 0 disables the step.
+    pub systemd_prewarm_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +157,9 @@ impl Config {
         let systemd_timeout_secs = env::var("RAWRR_SYSTEMD_TIMEOUT_SECS")
             .unwrap_or_else(|_| "300".to_string())
             .parse()?;
+        let systemd_prewarm_timeout_secs = env::var("RAWRR_SYSTEMD_PREWARM_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "3600".to_string())
+            .parse()?;
 
         Ok(Config {
             state_file,
@@ -173,6 +180,7 @@ impl Config {
             compose_wait_timeout_secs,
             systemd_user,
             systemd_timeout_secs,
+            systemd_prewarm_timeout_secs,
         })
     }
     
@@ -295,6 +303,7 @@ mod tests {
             compose_wait_timeout_secs: 180,
             systemd_user: false,
             systemd_timeout_secs: 300,
+            systemd_prewarm_timeout_secs: 3600,
         };
         assert_eq!(config.get_release_delay(), Duration::hours(6));
     }

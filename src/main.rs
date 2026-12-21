@@ -389,6 +389,12 @@ impl Rawrr {
         let user = self.config.systemd_user;
         for &u in upgrades {
             let unit = u.systemd_unit.as_deref().expect("partitioned on systemd_unit.is_some()");
+            if self.config.systemd_prewarm_timeout_secs > 0 {
+                let t = Duration::from_secs(self.config.systemd_prewarm_timeout_secs);
+                if let Err(e) = systemd::prewarm(&u.container_id, &u.service_name, &u.image, user, t).await {
+                    warn!("{}: layer pre-build failed (restarting anyway): {}", u.service_name, e);
+                }
+            }
             info!("{}: restarting systemd unit {}", u.service_name, unit);
             match systemd::restart(unit, user, timeout).await {
                 Ok(()) => self.finish_upgrade(u).await,
