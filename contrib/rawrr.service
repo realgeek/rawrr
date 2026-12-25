@@ -13,14 +13,16 @@ Environment=DOCKER_HOST=unix:///run/podman/podman.sock
 StateDirectory=rawrr
 Restart=on-failure
 # Root is needed for the podman socket and `systemctl restart`; narrow the rest.
+# The layer pre-build runs the podman CLI, which writes to the container storage
+# (anywhere graphroot points) and copies setuid files. So not "strict", and no
+# RestrictSUIDSGID.
 NoNewPrivileges=true
-ProtectSystem=strict
+ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
